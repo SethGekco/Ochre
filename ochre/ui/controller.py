@@ -129,6 +129,11 @@ class Controller:
         if self.bus is not None:
             self.bus.emit(topic, **payload)
 
+    def show_status(self, message, ms=6000):
+        """A line for the status bar. Kept, so a script or test can read it."""
+        self.last_status = message
+        self.emit("status", message=message, ms=ms)
+
     # ---- document lifecycle ---------------------------------------------
 
     def new_document(self, width=None, height=None, background=(255, 255, 255, 255)):
@@ -490,6 +495,7 @@ class Controller:
                 self.finish_tool()
             else:
                 self.tool.cancel(self._context())
+        self._settle_target()
         if 0 <= self.current_doc < len(self.documents):
             self.documents[self.current_doc] = self._capture()
 
@@ -522,6 +528,7 @@ class Controller:
         if index == self.current_doc:
             if self.tool is not None and self.tool.active:
                 self.tool.cancel(self._context())
+            self._settle_target()
             del self.documents[index]
             self.current_doc = -1
             if not self.documents:
@@ -1308,7 +1315,19 @@ class Controller:
     def apply_effect(self, name, params=None):
         """Run an adjustment or filter on what the tools paint (the layer, or
         its mask), inside the selection, as one undo step. What the effect
-        dialogs call on OK -- and so what an Action records."""
+        dialogs call on OK -- and so what an Action records.
+
+        On a text layer the text is rasterized first, as a brush does, and
+        the rasterizing is part of the same step."""
+        label = self._effect_label(name)
+        if not self.prepare_paint_target(label, "Text layer rasterized to apply %s" % label):
+            return self._apply_effect(name, params)
+        try:
+            return self._apply_effect(name, params)
+        finally:
+            self.settle_paint_target()
+
+    def _apply_effect(self, name, params=None):
         from ..engine.commands import PixelDelta
         effect = self.effects.create(name, **dict(params or {}))
         target = self.paint_target
@@ -2557,12 +2576,14 @@ class Controller:
         rect, mask = self._selection_window()
         if rect is None:
             return None
+        self.prepare_paint_target("Erase selection")
         cell = self.doc.cell(self.active_layer)
         delta = PixelDelta.capture(self.doc, self.active_layer.id, self.doc.frame.id,
                                    rect, "Erase selection")
         cell.erase_masked(rect, mask)
         if delta is not None:
             self.history.push(delta, "Erase selection", frame_id=self.doc.frame.id)
+        self.settle_paint_target()
         self.invalidate(rect)
         self.dirty_since_save = True
         self.emit("history.changed")
@@ -2576,6 +2597,7 @@ class Controller:
         rect, mask = self._selection_window()
         if rect is None:
             return None
+        self.prepare_paint_target("Fill selection")
         cell = self.doc.cell(self.active_layer)
         delta = PixelDelta.capture(self.doc, self.active_layer.id, self.doc.frame.id,
                                    rect, "Fill selection")
@@ -2584,6 +2606,7 @@ class Controller:
         cell.apply_masked(rect, block, mask)
         if delta is not None:
             self.history.push(delta, "Fill selection", frame_id=self.doc.frame.id)
+        self.settle_paint_target()
         self.invalidate(rect)
         self.dirty_since_save = True
         self.emit("history.changed")
@@ -2605,17 +2628,19 @@ class Controller:
         rect, mask = self._selection_window()
         if rect is None:
             return None
+        label = "Content-Aware Fill" if method == "content_aware" else "Smooth Fill"
+        self.prepare_paint_target(label)
         cell = self.doc.cell(self.active_layer)
         hole = self.selection.mask >= 1
         # A one-shot command can afford more iterations than a brush release.
         kw = {"quality": 2.0} if method == "content_aware" else {}
         filled = inpaint.fill_hole(cell.plane("rgba"), hole, method=method, **kw)
-        label = "Content-Aware Fill" if method == "content_aware" else "Smooth Fill"
         delta = PixelDelta.capture(self.doc, self.active_layer.id, self.doc.frame.id,
                                    rect, label)
         cell.lerp_masked(rect, filled[rect.slice()], mask)
         if delta is not None:
             self.history.push(delta, label, frame_id=self.doc.frame.id)
+        self.settle_paint_target()
         self.invalidate(rect)
         self.dirty_since_save = True
         self.emit("history.changed")
@@ -2759,10 +2784,10 @@ class Controller:
         self.primary = tuple(rgba)
         self.primary_index = index
         tool = self.tool
-        if tool is not None and tool.active and getattr(tool, "_edit", None) is not None \
-                and hasattr(tool, "set_colour") and getattr(self, "_ctx", None) is not None:
-            # Picking a colour while editing a text layer recolours the text.
-            rect = tool.set_colour(self._ctx, self.primary)
+        if tool is not None and tool.active and hasattr(tool, "set_colour") \
+                and getattr(self, "_ctx", None) is not None:
+            # Picking a colour while editing text recolours the text.
+            rect = tool.set_colour(self._ctx, self.primary, index)
             if rect is not None:
                 self.invalidate(rect)
         self.emit("colour.changed", which="primary", rgba=self.primary, index=index)
@@ -2891,6 +2916,7 @@ class Controller:
                 self.finish_tool()
             else:
                 self.tool.cancel(self._context())
+        self._settle_target()
         self.tool = tool
         self.tool_name = name
         self._tool_live = any(o.kind in (tool_options.INFO, tool_options.ACTION)
@@ -3042,9 +3068,129 @@ class Controller:
         self.emit("layers.changed")
         return True
 
+    def _prepare_text_target(self, x, y):
+        """Text tool press, painting mode: where the text will go.
+
+        Text under the pointer on a text layer is edited as text. Otherwise
+        the text is painted INTO the active layer: a text layer is
+        rasterized for it, as for any paint tool, and a layer with no pixels
+        of its own -- a group, an adjustment, a fill, a shape or a smart
+        object -- gets a new pixel layer above it, the one case that makes a
+        layer. That layer and the text on it undo as one step."""
+        from ..engine.commands import StructureDelta
+        if self.editing_mask:
+            return
+        hit = self.text_layer_at(x, y)
+        if hit is not None:
+            if hit is not self.active_layer:
+                self.set_active_layer(hit)
+            return
+        active = self.active_layer
+        kind = getattr(active, "kind", "raster")
+        if active is None or (kind == "raster" and not active.is_group):
+            return
+        if kind == "text":
+            self.prepare_paint_target("Text")
+            return
+        parent, index = None, None
+        if active.parent is not None:
+            parent = active.parent if active.parent is not self.doc.root else None
+            index = active.parent.index_of(active) + 1
+        self._text_prev = active
+        layer = self.doc.add_layer("Text", parent=parent, index=index)
+        self._target_prefix = ([StructureDelta.insertion(self.doc, layer, "Text")],
+                               self.history.checkpoint())
+        self.set_active_layer(layer)
+        self.compositor.invalidate()
+        self.emit("layers.changed")
+        what = "a group" if active.is_group else {
+            "adjustment": "an adjustment layer", "fill": "a fill layer",
+            "shape": "a shape layer", "smart": "a smart object"}.get(kind, "not a pixel layer")
+        self.show_status("%s is %s, with no pixels to paint text into: the text goes on a "
+                    "new layer above it." % (active.name, what))
+
+    # ---- painting on a text layer -------------------------------------------
+    # A text layer holds no pixels of its own, so a brush on one painted a
+    # cell the compositor never shows: the stroke went nowhere and the user
+    # could not draw. Now the first edit rasterizes the text in place (its
+    # styles, mask and opacity stay) and the rasterizing undoes together with
+    # that edit, as ONE step. Escape, or an edit that records nothing, puts
+    # the text layer back exactly. The same pending prefix carries the pixel
+    # layer the Text tool makes above a group, so that undoes with its text.
+
+    def _rasterize_text(self, layer, label):
+        """Turn a text layer into pixels, outside history. The commands
+        that undo it, already applied."""
+        from ..engine import textlayer
+        from ..engine.commands import CellSnapshot, PixelDelta, PropertyDelta
+        bounds = self.doc.bounds
+        rgba = textlayer.pixels(layer.params, bounds)
+        undo = []
+        for frame in self.doc.frames:
+            if (layer.id, frame.id) in self.doc.cells:
+                undo.append(PixelDelta.capture(self.doc, layer.id, frame.id, bounds, label))
+            else:
+                undo.append(CellSnapshot.capture(self.doc, layer.id, frame.id, label))
+            cell = self.doc.cell(layer, frame)
+            cell.plane("rgba")[...] = rgba
+            cell._touched(bounds)
+        for attr, raster in (("kind", "raster"), ("params", {})):
+            undo.append(PropertyDelta(layer.id, attr, getattr(layer, attr), label))
+            setattr(layer, attr, raster)
+        return undo
+
+    def prepare_paint_target(self, label="Rasterize", message=None):
+        """About to paint on (or filter) a text layer: rasterize it in place,
+        pending until settle_paint_target(). True when it did."""
+        target = self.paint_target
+        if target is None or getattr(target, "is_mask", False) \
+                or getattr(target, "kind", "raster") != "text" \
+                or getattr(self, "_target_prefix", None) is not None:
+            return False
+        since = self.history.checkpoint()
+        self._target_prefix = (self._rasterize_text(target, label), since)
+        self.compositor.invalidate()
+        self.invalidate()
+        self.emit("layers.changed")
+        self.show_status(message or "Text layer rasterized to paint on it")
+        return True
+
+    def settle_paint_target(self, done=True):
+        """Fold a pending rasterize into whatever has been pushed since, so
+        both undo as one step -- or, once the edit is over (`done`) with
+        nothing pushed, undo it and leave the text layer as it was."""
+        pending = getattr(self, "_target_prefix", None)
+        if pending is None:
+            return False
+        undo, since = pending
+        if self.history.fold(since, before=undo) is not None:
+            self._target_prefix = None
+            return True
+        if not done:
+            return False
+        self._target_prefix = None
+        from ..engine.commands import CompoundCommand
+        CompoundCommand(undo).undo(self.doc)
+        self._repair_active()
+        self.compositor.invalidate()
+        self.invalidate()
+        self.emit("layers.changed")
+        return True
+
+    def _settle_target(self):
+        tool = self.tool
+        return self.settle_paint_target(done=tool is None or not tool.active)
+
+    def _paints_target(self, tool):
+        """Whether a press with this tool writes the paint target's pixels."""
+        return (tool.wants_stroke and tool.affects == "pixels"
+                and getattr(tool, "name", "") != "text"
+                and tool.option("mode", "pixels") not in ("shape", "path"))
+
     def begin_stroke(self, x, y, pressure=1.0, modifiers=0, button=1):
         if self.tool is None or self.active_layer is None:
             return None
+        self._settle_target()
         x, y = self._snapped(x, y)
         # A tool that is collecting clicks (polygonal lasso, scissors) keeps
         # its context and its "before" snapshot across presses.
@@ -3062,18 +3208,28 @@ class Controller:
         if continuing and getattr(self, "_ctx", None) is not None:
             self._ctx.pick_radius = self.pick_radius
             rect = self.tool.begin(self._ctx, ToolEvent(x, y, pressure, modifiers, button))
+            # A press away from Grid Draw's grid commits it: a pending
+            # rasterize folds into THAT step, not the next grid's.
+            self._settle_target()
             self._take_request()
             self._tool_state()
             return rect
         text_new = False
-        if (getattr(self.tool, "name", "") == "text" and self.tool.option("layer", True)
-                and not getattr(self.tool, "changes_selection", False) and not self.tool.active):
-            text_new = self._prepare_text_layer(x, y)
+        if (getattr(self.tool, "name", "") == "text" and not self.tool.active
+                and not getattr(self.tool, "changes_selection", False)):
+            if self.tool.option("layer", False):
+                text_new = self._prepare_text_layer(x, y)
+            else:
+                self._prepare_text_target(x, y)
+        elif self._paints_target(self.tool):
+            self.prepare_paint_target(self.tools.label(self.tool_name) if self.tool_name
+                                      else "Paint")
         self._ctx = self._context()
         self._ctx.text_layer_new = text_new
         if self.tool.wants_stroke:
             self.compositor.build_cache(self.active_layer)
         rect = self.tool.begin(self._ctx, ToolEvent(x, y, pressure, modifiers, button))
+        self._settle_target()
         self._sync_from_context()
         self.dirty_since_save = True
         self._tool_state()
@@ -3110,6 +3266,7 @@ class Controller:
             if grouping:
                 self.history.end_group(self.tools.label(self.tool_name)
                                        if self.tool_name else "Selection")
+        self._settle_target()
         if getattr(self.tool, "shows_paths", False):
             # Path tools edit the document's paths directly; the Paths dock
             # and the canvas outline follow from this.
@@ -3201,6 +3358,7 @@ class Controller:
         if tool is None or not tool.active or not hasattr(tool, "finish"):
             return None
         result = tool.finish(self._ctx)
+        self._settle_target()
         if self._repair_active():
             self.emit("history.changed")
         if getattr(tool, "name", "") == "text":
@@ -3244,6 +3402,8 @@ class Controller:
         if self.tool is None or not self.tool.active:
             return None
         rect = self.tool.cancel(self._ctx)
+        if self._settle_target():
+            rect = self.doc.bounds
         self._repair_active()
         if hasattr(self, "_sel_before"):
             del self._sel_before
@@ -4924,6 +5084,7 @@ class Controller:
             rect = self.cancel_stroke()
             self.emit("history.changed")
             return rect
+        self._settle_target()
 
         rect = self.history.undo(self.doc)
         self._after_history_step(rect)
@@ -4936,6 +5097,7 @@ class Controller:
         # uncommitted to redo.
         if self.tool is not None and self.tool.active:
             self.cancel_stroke()
+        self._settle_target()
 
         rect = self.history.redo(self.doc)
         self._after_history_step(rect)

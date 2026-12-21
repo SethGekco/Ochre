@@ -246,6 +246,16 @@ class Layout:
                 row * self.line_step - self.crop_y,
                 self.line_step)
 
+    def block_width(self):
+        """The widest line's advance: the width the lines are aligned in."""
+        widths = [0.0]
+        for line in self.lines:
+            try:
+                widths.append(self.font.getlength(line))
+            except AttributeError:
+                widths.append(self.font.getbbox(line)[2] if line else 0)
+        return max(widths)
+
     def index_at(self, x, y):
         """The character index nearest a point -- for click-to-position."""
         row = max(0, min(int((y + self.crop_y) // max(1, self.line_step)),
@@ -387,6 +397,14 @@ def vertical_layout(text, family="DejaVu Sans", size=24, line_spacing=1.0,
     cropped = np.ascontiguousarray(arr[y0:y1, x0:x1])
     return VerticalLayout(cropped, cropped.shape[1], cropped.shape[0],
                           x0 - pad, y0 - pad, column, pitch, lines, font)
+
+
+def ascent(font):
+    """How far the first baseline sits below the top of a laid-out block."""
+    try:
+        return font.getmetrics()[0]
+    except AttributeError:
+        return font.getbbox("Ag")[3]
 
 
 def _line_height(font):

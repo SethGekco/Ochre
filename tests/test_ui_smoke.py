@@ -1430,7 +1430,7 @@ def main():
         wx, wy = v.doc_to_widget(dx, dy)
         return QPoint(int(round(wx)), int(round(wy)))
     bg6 = ctl2.active_layer
-    ctl2.set_tool("text", size=40)
+    ctl2.set_tool("text", layer=True, size=40)     # "Editable text layer" on
     QTest.mouseClick(vp2, Qt.LeftButton, Qt.NoModifier, at6(20, 30))
     QTest.keyClicks(win2.canvas, "Ochre")
     app.processEvents()

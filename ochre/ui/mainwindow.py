@@ -196,6 +196,8 @@ class MainWindow(QMainWindow):
         bus.subscribe("comps.changed", lambda **k: self.comps_dock.sync())
         bus.subscribe("brushes.changed", lambda **k: self.brushes_dock.sync())
         bus.subscribe("tool.request", self._on_tool_request)
+        bus.subscribe("status", lambda message="", ms=6000, **k:
+                      self.statusBar().showMessage(message, ms))
         bus.subscribe("colour.view", lambda **k: self.canvas.colour_changed())
         self.canvas.cursor_moved.connect(self.info_dock.pointer)
         self.canvas.cursor_moved.connect(self._on_cursor)
@@ -1864,8 +1866,14 @@ class MainWindow(QMainWindow):
         effect = self.effects.create(name)
         if effect is None:
             return None
+        # A filter on a text layer works on its pixels: rasterize first, so
+        # the preview shows. OK folds that into the filter's undo step;
+        # Cancel puts the text layer back.
+        self.ctl.prepare_paint_target(effect.label, "Text layer rasterized to apply %s"
+                                      % effect.label)
         dialog = EffectDialog(effect, self.ctl, self)
         dialog.exec()
+        self.ctl.settle_paint_target()
         self.canvas.refresh()
         self.canvas.viewport().update()
         self._update_title()

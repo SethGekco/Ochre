@@ -98,6 +98,11 @@ class _DragTool(Tool):
         return clipped
 
 
+def _half_up(v):
+    """Round half up, not half to even: the anchor must not wobble."""
+    return int(math.floor(v + 0.5))
+
+
 def event_none():
     """A left-button stand-in, for paths that already resolved the colour."""
     from .base import ToolEvent
@@ -448,6 +453,11 @@ class TextTool(_DragTool):
     becomes the undo entry, what you see while typing is exactly what gets
     committed.
 
+    By default the text is painted INTO the current layer when it is
+    committed -- one undo step, no new layer -- so the next brush stroke
+    lands on the same layer. "Editable text layer" keeps the text as a
+    text layer instead; the controller makes or picks that layer.
+
     The in-canvas caret and keyboard handling belong to the UI; everything
     below is headless and scriptable.
     """
@@ -471,10 +481,11 @@ class TextTool(_DragTool):
                           labels={"pixels": "Text", "selection": "Selection (type mask)"},
                           tip="Selection makes the letters a selection instead of "
                               "paint: Photoshop's Type Mask tools."),
-                    O.Opt("layer", O.BOOL, True, "Editable text layer",
-                          tip="On: the text goes on its own text layer and stays "
-                              "editable -- click it again to change it. Off: it is "
-                              "painted onto the current layer, as in Paint.NET."),
+                    O.Opt("layer", O.BOOL, False, "Editable text layer",
+                          tip="Off: committing paints the text into the current layer "
+                              "as one undo step, as in Paint.NET. On: the text goes on "
+                              "its own text layer and stays editable -- click it again "
+                              "to change it."),
                     O.Opt("box_width", O.INT, 0, "Box", 0, 20000, 10, suffix=" px",
                           tip="Paragraph box width: lines wrap to fit. 0 is point text. "
                               "Dragging when you start a text layer sets it."),
@@ -496,23 +507,34 @@ class TextTool(_DragTool):
     def vertical(self):
         return self.option("orientation", "horizontal") == "vertical"
 
+    @staticmethod
+    def insertion_point(x, y):
+        """Where a press at (x, y) anchors the text: the nearest pixel
+        corner, rounded half up. The canvas draws its I-beam at this same
+        point, so the pointer shows exactly where the text will start."""
+        return (float(_half_up(x)), float(_half_up(y)))
+
+    def _boxed(self):
+        """A paragraph box: text layers only, and only horizontal ones."""
+        return (int(self.option("box_width", 0) or 0) > 0 and not self.vertical
+                and getattr(self, "_edit", None) is not None)
+
     def _display_text(self):
         """The string as laid out: wrapped to the box, when there is one.
         Wrapping only turns spaces into newlines, so indices are unchanged."""
         body = str(self.option("text", ""))
-        width = int(self.option("box_width", 0) or 0)
-        if width > 0 and not self.vertical and getattr(self, "_edit", None) is not None:
+        if self._boxed():
             from .. import textlayer
             body = textlayer.wrap(body, str(self.option("font", "DejaVu Sans")),
-                                  int(self.option("size", 24)), width)
+                                  int(self.option("size", 24)), int(self.option("box_width")))
         return body
 
     def _anchor_x(self):
         """Where alignment hangs from: the anchor, or the box edge or middle."""
         from .. import text as textmod
         ax = self._anchor[0]
-        width = int(self.option("box_width", 0) or 0)
-        if width > 0 and not self.vertical and getattr(self, "_edit", None) is not None:
+        if self._boxed():
+            width = int(self.option("box_width"))
             align = self._align()
             ax += width / 2.0 if align == textmod.CENTER else width if align == textmod.RIGHT else 0
         return ax
@@ -535,8 +557,103 @@ class TextTool(_DragTool):
 
     def _align(self):
         from .. import text as textmod
-        # Vertical text anchors at its top-left; alignment is a horizontal idea.
+        # Vertical text anchors at its first column; alignment is a horizontal idea.
         return textmod.LEFT if self.vertical else str(self.option("align", textmod.LEFT))
+
+    def _align_offset(self, lay):
+        """How far left of the anchor the lines' block starts."""
+        from .. import text as textmod
+        align, width = self._align(), lay.block_width()
+        return width / 2.0 if align == textmod.CENTER else width if align == textmod.RIGHT else 0.0
+
+    # ---- where the text sits ---------------------------------------------
+    # The anchor is the point the user clicked, and the first line's
+    # BASELINE runs through it. Left-aligned text starts its ink exactly
+    # there -- the first glyph's left edge on the click, not a side bearing
+    # to the right of it -- and centred or right-aligned lines hang their
+    # middle or right end from it. Anchoring the ink's top-left instead, as
+    # this tool once did, moved the text as it was typed -- "a" then "H"
+    # pushed the "a" down by the height of the capital -- and left nothing
+    # fixed for the canvas to mark. Vertical text anchors at the top centre
+    # of its first column, a paragraph box at its top-left corner.
+
+    def _ink_origin(self, lay):
+        """Where the layout's tight coverage goes: its top-left, in the
+        document. The paint, a text layer's x and y, the caret and the box
+        outline are all placed from this one answer."""
+        from .. import text as textmod
+        ax, ay = self._anchor
+        if self.vertical:
+            bx = ax - (len(lay.lines) - 1) * lay.column - lay.column / 2.0
+            by = ay
+        elif self._boxed() and lay.width:
+            # Inside a box the ink aligns to the box, as the compositor
+            # renders a text layer; the box's top is the first line's top.
+            return (textmod.place(lay.coverage, self._anchor_x(), 0, self._align()).x,
+                    _half_up(ay) + lay.crop_y)
+        elif self._boxed():
+            bx, by = self._anchor_x(), ay
+        else:
+            bx = ax - self._align_offset(lay)
+            by = ay - textmod.ascent(lay.font)
+            if lay.width and self._align() == textmod.LEFT:
+                return _half_up(ax), _half_up(by) + lay.crop_y
+        return _half_up(bx) + lay.crop_x, _half_up(by) + lay.crop_y
+
+    def _anchor_from_layer(self, p):
+        """The anchor an existing text layer's x and y imply: _ink_origin
+        run backwards, so re-editing leaves the text exactly where it was."""
+        from .. import text as textmod
+        x, y = float(p["x"]), float(p["y"])
+        self._anchor = (x, y)
+        lay = self._layout()
+        if not lay.width:
+            return
+        if self._boxed():
+            self._anchor = (x, float(_half_up(y) - lay.crop_y))
+            return
+        rect = textmod.place(lay.coverage, x, y, self._align())
+        bx, by = rect.x - lay.crop_x, rect.y - lay.crop_y
+        if self.vertical:
+            self._anchor = (bx + (len(lay.lines) - 1) * lay.column + lay.column / 2.0, float(by))
+        elif self._align() == textmod.LEFT:
+            self._anchor = (float(rect.x), float(by + textmod.ascent(lay.font)))
+        else:
+            self._anchor = (bx + self._align_offset(lay), float(by + textmod.ascent(lay.font)))
+
+    def frame_rect(self, ctx=None):
+        """The live text box in document coordinates: every line's full box
+        (a paragraph's full width), grown to take in overhanging ink and the
+        caret. What the canvas outlines while the text is being edited."""
+        if getattr(self, "_anchor", None) is None:
+            return None
+        lay = self._layout()
+        ox, oy = self._ink_origin(lay)
+        bx, by = ox - lay.crop_x, oy - lay.crop_y
+        if self.vertical:
+            rows = max([len(line) for line in lay.lines] + [1])
+            rect = Rect(bx, by, len(lay.lines) * lay.column, rows * lay.pitch)
+        elif self._boxed():
+            rect = Rect(_half_up(self._anchor[0]), by, int(self.option("box_width")),
+                        lay.line_step * len(lay.lines))
+        else:
+            rect = Rect(bx, by, max(1, int(math.ceil(lay.block_width()))),
+                        lay.line_step * len(lay.lines))
+        if lay.width:
+            rect = rect.union(Rect(ox, oy, lay.width, lay.height))
+        caret = self.caret_rect(ctx)
+        return rect if caret is None else rect.union(caret)
+
+    def overlay(self):
+        """While editing: the text box, and a mark at the anchor -- the
+        point that was clicked, which the first glyph's baseline starts from."""
+        if not self.active or getattr(self, "_anchor", None) is None:
+            return []
+        frame = self.frame_rect()
+        out = [] if frame is None else [("rect", (frame.x, frame.y, frame.x1, frame.y1))]
+        style = "vertical" if self.vertical else "box" if self._boxed() else "baseline"
+        out.append(("anchor", tuple(self._anchor), style))
+        return out
 
     # ---- text layers -----------------------------------------------------
     # When the layer under the tool is a TEXT layer (the controller makes
@@ -544,10 +661,21 @@ class TextTool(_DragTool):
     # the compositor renders them. self._edit holds the session.
 
     def _layer_params(self):
+        from .. import text as textmod
         p = {k: self.option(k) for k in self._LAYER_KEYS}
         p["text"] = str(p["text"] or "")
         p["color"] = tuple(self._colour)
-        p["x"], p["y"] = float(self._anchor[0]), float(self._anchor[1])
+        # A text layer's x and y are where its ink's top-left goes (or, for
+        # centred and right-aligned text, its middle or right end) -- what
+        # documents have always stored -- worked out from the anchor.
+        lay = self._layout()
+        ix, iy = self._ink_origin(lay)
+        if self._boxed():
+            p["x"] = float(self._anchor[0])
+        else:
+            align, w = self._align(), lay.width
+            p["x"] = float(ix + (w / 2.0 if align == textmod.CENTER else w if align == textmod.RIGHT else 0))
+        p["y"] = float(iy)
         return p
 
     def _apply(self, ctx):
@@ -573,11 +701,12 @@ class TextTool(_DragTool):
     def _begin_layer_edit(self, ctx, event):
         layer = ctx.layer
         new = bool(getattr(ctx, "text_layer_new", False)) or not layer.params.get("text")
+        start = self.insertion_point(event.x, event.y)
         self._edit = {"layer": layer, "new": new, "rect": None,
                       "before": None if new else dict(layer.params),
-                      "start": (event.x, event.y)}
+                      "start": start}
         if new:
-            self._anchor = (event.x, event.y)
+            self._anchor = start
             self._colour = tuple(ctx.colour_for(event))
             self.set_option("box_width", 0)
         else:
@@ -585,7 +714,7 @@ class TextTool(_DragTool):
             p = textlayer.full(layer.params)
             for k in self._LAYER_KEYS:
                 self.set_option(k, p[k])
-            self._anchor = (float(p["x"]), float(p["y"]))
+            self._anchor_from_layer(p)
             colour = p["color"]
             self._colour = tuple(int(v) for v in (colour.split(",") if isinstance(colour, str) else colour))
             self.caret_from_point(ctx, event.x, event.y)
@@ -597,12 +726,15 @@ class TextTool(_DragTool):
             return self._apply(ctx)
         return None
 
-    def set_colour(self, ctx, rgba):
-        """The primary colour changed while editing a text layer: recolour it."""
-        if getattr(self, "_edit", None) is None:
-            return None
+    def set_colour(self, ctx, rgba, index=None):
+        """The primary colour changed mid-edit: recolour the text."""
         self._colour = tuple(rgba)
-        return self._apply(ctx)
+        if getattr(self, "_edit", None) is not None:
+            return self._apply(ctx)
+        if self._session is None or self.changes_selection:
+            return None
+        self._index = index
+        return self.set_text(ctx, str(self.option("text", "")))
 
     def on_begin(self, ctx, event):
         if ctx.cell is None:
@@ -611,7 +743,11 @@ class TextTool(_DragTool):
         if getattr(ctx.layer, "kind", "raster") == "text" and not self.changes_selection:
             return self._begin_layer_edit(ctx, event)
         self._session = self._begin_session(ctx)
-        self._anchor = (event.x, event.y)
+        self._anchor = self.insertion_point(event.x, event.y)
+        # Latched for the whole edit: typing re-renders with no event, and
+        # text started with the right button stays the secondary colour.
+        self._colour = tuple(ctx.colour_for(event))
+        self._index = ctx.index_for(event)
         self._last_rect = None
         return self._render(ctx, event)
 
@@ -622,13 +758,14 @@ class TextTool(_DragTool):
             if not self._edit["new"]:
                 return None
             sx, sy = self._edit["start"]
-            width = abs(event.x - sx)
-            self._anchor = (min(sx, event.x), sy)
+            ex, _ey = self.insertion_point(event.x, event.y)
+            width = abs(ex - sx)
+            self._anchor = (min(sx, ex), sy)
             self.set_option("box_width", int(width) if width > 8 else 0)
             return self._apply(ctx)
         if self._session is None:
             return None
-        self._anchor = (event.x, event.y)
+        self._anchor = self.insertion_point(event.x, event.y)
         return super().on_motion(ctx, event)
 
     def on_end(self, ctx, event):
@@ -640,7 +777,7 @@ class TextTool(_DragTool):
             return self._edit.get("rect")
         if self._session is None:
             return None
-        self._anchor = (event.x, event.y)
+        self._anchor = self.insertion_point(event.x, event.y)
         restored = self._session.restore(self._last_rect)
         drawn = self._render(ctx, event)
         self._last_rect = drawn
@@ -724,21 +861,15 @@ class TextTool(_DragTool):
     def caret_rect(self, ctx):
         """Where to draw the caret, in DOCUMENT coordinates.
 
-        Returns a 1-pixel-wide Rect. Returned even when the string is empty,
-        which is exactly when a caret matters most -- otherwise clicking to
-        start typing shows nothing at all.
+        Returns a 1-pixel-wide Rect, a line tall. Returned even when the
+        string is empty, which is exactly when a caret matters most --
+        otherwise clicking to start typing shows nothing at all.
         """
-        from .. import text as textmod
-
-        if self._anchor is None:
+        if getattr(self, "_anchor", None) is None:
             return None
         lay = self._layout()
         cx, cy, extent = lay.caret_at(self.caret)
-
-        ax, ay = self._anchor_x(), self._anchor[1]
-        origin = textmod.place(lay.coverage, ax, ay, self._align()) if lay.width else None
-        ox = origin.x if origin is not None else int(round(ax))
-        oy = origin.y if origin is not None else int(round(ay))
+        ox, oy = self._ink_origin(lay)
         if getattr(lay, "vertical", False):
             # Between two stacked characters the caret lies across the column.
             return Rect(ox + cx, oy + cy, max(1, int(extent)), 1)
@@ -746,15 +877,10 @@ class TextTool(_DragTool):
 
     def caret_from_point(self, ctx, x, y):
         """Click-to-position: move the caret nearest a document point."""
-        from .. import text as textmod
-
-        if self._anchor is None:
+        if getattr(self, "_anchor", None) is None:
             return self.caret
         lay = self._layout()
-        ax, ay = self._anchor_x(), self._anchor[1]
-        origin = textmod.place(lay.coverage, ax, ay, self._align()) if lay.width else None
-        ox = origin.x if origin is not None else int(round(ax))
-        oy = origin.y if origin is not None else int(round(ay))
+        ox, oy = self._ink_origin(lay)
         self.caret = lay.index_at(x - ox, y - oy)
         return self.caret
 
@@ -847,23 +973,13 @@ class TextTool(_DragTool):
 
     def _coverage(self):
         """(rect, window) of the current text in document space, or None."""
-        from .. import text as textmod
-        body = str(self.option("text", ""))
-        if not body or self._anchor is None:
+        if not str(self.option("text", "")) or self._anchor is None:
             return None
-        if self.vertical:
-            cov = self._layout().coverage
-        else:
-            cov, _w, _h = textmod.render_coverage(
-                body,
-                family=str(self.option("font", "DejaVu Sans")),
-                size=int(self.option("size", 24)),
-                align=str(self.option("align", textmod.LEFT)),
-                line_spacing=float(self.option("line_spacing", 1.0)),
-                antialias=bool(self.option("antialias", True)))
-        if cov.size == 0:
+        lay = self._layout()
+        if lay.coverage.size == 0:
             return None
-        return textmod.place(cov, self._anchor[0], self._anchor[1], self._align()), cov
+        x, y = self._ink_origin(lay)
+        return Rect(x, y, lay.width, lay.height), lay.coverage
 
     def _render(self, ctx, event):
         cell = ctx.cell
@@ -888,9 +1004,23 @@ class TextTool(_DragTool):
             cell.apply_masked(clipped, src, (window.astype(np.uint16) * 140 // 255
                                              ).astype(np.uint8))
             return clipped
-        colour = ctx.colour_for(event) if event is not None else ctx.primary
+        cov = ctx.coverage(window, clipped)
+        index = getattr(self, "_index", None)
+        if index is not None and cell.index_locked:
+            # An index-locked layer with a palette index chosen gets that
+            # index itself, as the pencil does. An antialiased edge cannot be
+            # half an index, so coverage under half is left unpainted. (With
+            # no index chosen the colour goes through apply_masked, which
+            # thresholds the same way and matches it into the palette.)
+            hard = (np.asarray(cov) >= 128).astype(np.uint8) * 255
+            cell.apply_masked(clipped, np.full((clipped.h, clipped.w), index, np.uint8),
+                              hard, name="index")
+            return clipped
+        colour = getattr(self, "_colour", None)
+        if colour is None:
+            colour = ctx.colour_for(event) if event is not None else ctx.primary
         src[:] = colour
-        cell.apply_masked(clipped, src, ctx.coverage(window, clipped))
+        cell.apply_masked(clipped, src, cov)
         return clipped
 
     def _commit_mask(self, ctx):

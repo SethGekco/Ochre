@@ -174,6 +174,35 @@ class HistoryStack:
         self._group = None
         self._group_depth = 0
 
+    def checkpoint(self):
+        """A token for "the entries as they are now", for fold()."""
+        return (self.position, self.evicted)
+
+    def fold(self, since, before=(), label=None):
+        """Merge every entry pushed since `since` (a checkpoint) into one,
+        with the `before` commands in front of them.
+
+        For a change made BEFORE an edit whose outcome was not yet known --
+        a text layer rasterized so a brush can paint on it. The commands in
+        `before` are already applied; they undo after the edit's own, as one
+        step. None when nothing has been pushed since.
+        """
+        position, evicted = since
+        start = max(0, position + 1 - (self.evicted - evicted))
+        if start > self.position:
+            return None
+        new = self.entries[start:self.position + 1]
+        last = new[-1]
+        label = label or last.label
+        from .commands import CompoundCommand
+        entry = HistoryEntry(CompoundCommand(list(before) + [e.command for e in new], label),
+                             label, last.frame_id)
+        self.entries[start:self.position + 1] = [entry]
+        self.position = start
+        self._nbytes = sum(e.nbytes() for e in self.entries)
+        self._notify()
+        return entry
+
     # ---- traversal -------------------------------------------------------
 
     def _apply(self, index, doc):

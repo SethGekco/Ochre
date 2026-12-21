@@ -28,7 +28,7 @@ from fractions import Fraction
 import numpy as np
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QBrush, QColor, QImage, QPainter, QPainterPath, QPen, QPixmap,
-                           QTransform)
+                           QPolygon, QTransform)
 from PySide6.QtWidgets import QAbstractScrollArea
 
 from ..engine import proxy
@@ -414,12 +414,19 @@ class CanvasView(QAbstractScrollArea):
         rect = self._caret_widget_rect()
         if rect is None:
             return
-        # Drawn in an inverting mode so it stays visible over any colour --
+        # A dark line in a light halo, so it stays visible over any colour --
         # a black caret vanishes on black text, which is exactly where
-        # someone is most likely to be typing.
+        # someone is most likely to be typing, and an inverting one all but
+        # vanishes on mid-grey. It is a line between pixels, not a pixel
+        # column, so it stays thin as the zoom grows.
+        core = 2 if self.view.scale >= 3 else 1
+        if rect.width() > rect.height():         # vertical text: across the column
+            line = QRect(rect.x(), rect.y(), rect.width(), core)
+        else:
+            line = QRect(rect.x(), rect.y(), core, rect.height())
         painter.save()
-        painter.setCompositionMode(QPainter.RasterOp_SourceXorDestination)
-        painter.fillRect(rect, QColor(255, 255, 255))
+        painter.fillRect(line.adjusted(-1, -1, 1, 1), QColor(255, 255, 255, 230))
+        painter.fillRect(line, QColor(0, 0, 0))
         painter.restore()
 
     # ---- painting --------------------------------------------------------
@@ -625,6 +632,38 @@ class CanvasView(QAbstractScrollArea):
                 painter.drawText(QPoint(int(wx) + 9, int(wy) + 15), text)
                 painter.setPen(QColor(255, 255, 255))
                 painter.drawText(QPoint(int(wx) + 8, int(wy) + 14), text)
+            elif kind == "anchor":
+                self._draw_anchor(painter, w2d(*prim[1]), prim[2] if len(prim) > 2 else "baseline")
+        painter.restore()
+
+    def _draw_anchor(self, painter, point, style):
+        """The text tool's anchor: the exact point that was clicked. A small
+        pointer whose tip is on the point, kept clear of where the glyphs
+        go so it never hides their first pixels, and a line along the edge
+        the text starts from -- the baseline, running right; for vertical
+        text the top of the column; for a paragraph box its top and left.
+        Black on a white halo, whole screen pixels: crisp on any image at
+        any zoom."""
+        x, y = (int(math.floor(v + 0.5)) for v in point)
+        if style == "box":
+            lines = [(x, y, x + 9, y), (x, y, x, y + 9)]
+            tip = [QPoint(x, y), QPoint(x - 6, y), QPoint(x, y - 6)]
+        elif style == "vertical":
+            lines = [(x - 6, y, x + 6, y)]
+            tip = [QPoint(x, y), QPoint(x - 4, y - 6), QPoint(x + 4, y - 6)]
+        else:
+            lines = [(x, y, x + 10, y)]
+            tip = [QPoint(x, y), QPoint(x, y + 6), QPoint(x - 6, y + 6)]
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        for pen, fill in ((QPen(QColor(255, 255, 255, 230), 3, Qt.SolidLine, Qt.SquareCap),
+                           QColor(255, 255, 255, 230)),
+                          (QPen(QColor(0, 0, 0), 1), QColor(0, 0, 0))):
+            painter.setPen(pen)
+            for x0, y0, x1, y1 in lines:
+                painter.drawLine(x0, y0, x1, y1)
+            painter.setBrush(fill)
+            painter.drawPolygon(QPolygon(tip))
         painter.restore()
 
     def _draw_grid(self, painter):
@@ -986,6 +1025,11 @@ class CanvasView(QAbstractScrollArea):
         _cursor, shape = self._appearance()
         if shape == "none":
             return None
+        if shape in self._IBEAMS:
+            x, y = self._ibeam_point()
+            if shape == "ibeam_vertical":
+                return QRect(x - 8, y - 4, 17, 15)
+            return QRect(x - 5, y - 15, 11, 21)
         dx, dy = self._hover
 
         if shape == "point":
@@ -1005,11 +1049,50 @@ class CanvasView(QAbstractScrollArea):
         return QRect(int(round(ax)), int(round(ay)),
                      max(1, int(round(bx - ax))), max(1, int(round(by - ay))))
 
+    # The text tools' pointer: an I-beam the canvas draws itself (the tools
+    # hide the system cursor), so it can sit EXACTLY on the insertion point
+    # -- the nearest pixel corner, where the press will anchor the text --
+    # rather than wherever a cursor image's hotspot falls.
+    _IBEAMS = ("ibeam", "ibeam_vertical")
+
+    def _ibeam_point(self):
+        """The widget point of the text insertion point under the pointer,
+        snapped the way the press will be."""
+        dx, dy = self.ctl._snapped(*self._hover)
+        tool = self.ctl.tool
+        if tool is not None and hasattr(tool, "insertion_point"):
+            dx, dy = tool.insertion_point(dx, dy)
+        wx, wy = self.view.doc_to_widget(dx, dy)
+        return int(math.floor(wx + 0.5)), int(math.floor(wy + 0.5))
+
+    def _draw_ibeam(self, painter, shape):
+        """An I-beam whose baseline mark -- the long cross-bar -- is on the
+        insertion point. For vertical text it lies on its side: the bar
+        along the column's top, the mark down its centre line."""
+        x, y = self._ibeam_point()
+        if shape == "ibeam_vertical":
+            lines = [(x - 7, y, x + 7, y), (x - 7, y - 2, x - 7, y + 2),
+                     (x + 7, y - 2, x + 7, y + 2), (x, y, x, y + 8)]
+        else:
+            lines = [(x, y - 13, x, y + 4), (x - 2, y - 13, x + 2, y - 13),
+                     (x - 2, y + 4, x + 2, y + 4), (x - 4, y, x + 4, y)]
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        for pen in (QPen(QColor(255, 255, 255, 220), 3, Qt.SolidLine, Qt.SquareCap),
+                    QPen(QColor(0, 0, 0), 1)):
+            painter.setPen(pen)
+            for x0, y0, x1, y1 in lines:
+                painter.drawLine(x0, y0, x1, y1)
+        painter.restore()
+
     def _draw_footprint(self, painter):
         rect = self._footprint_rect()
         if rect is None or self._drawing and not self._show_while_drawing:
             return
         _cursor, shape = self._appearance()
+        if shape in self._IBEAMS:
+            self._draw_ibeam(painter, shape)
+            return
 
         # Drawn twice, black over white, so the outline stays visible on any
         # colour underneath -- the same problem the caret solves with XOR,
@@ -1180,9 +1263,13 @@ class CanvasView(QAbstractScrollArea):
         tool = self._text_tool()
         if tool is not None and event.button() == Qt.LeftButton:
             dx, dy = self._doc_pos(event.position())
-            box = tool.caret_rect(self.ctl._context())
-            inside = box is not None and box.inflated(
-                max(8, int(tool.option("size", 24)))).contains(int(dx), int(dy))
+            # Inside the text box (a few screen pixels' grace) moves the
+            # caret; anywhere else starts new text there.
+            box = tool.frame_rect(self.ctl._context()) if hasattr(tool, "frame_rect") \
+                else tool.caret_rect(self.ctl._context())
+            grace = max(1, int(math.ceil(6.0 / max(self.view.scale, 1e-6))))
+            inside = box is not None and box.inflated(grace).contains(
+                int(math.floor(dx)), int(math.floor(dy)))
             if inside:
                 # Reposition within the text being edited.
                 tool.caret_from_point(self.ctl._context(), dx, dy)

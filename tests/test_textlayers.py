@@ -64,7 +64,7 @@ def main():
     ctl = fresh()
     bg = ctl.active_layer
     bg_before = ctl.doc.cell(bg).plane("rgba").copy()
-    ctl.set_tool("text", size=32)
+    ctl.set_tool("text", layer=True, size=32)      # "Editable text layer" on
     ctl.set_primary((200, 0, 0, 255))
     n0 = len(ctl.history_labels())
     click(ctl, 20, 20)
@@ -138,7 +138,7 @@ def main():
 
     # ---- paragraph box --------------------------------------------------------------------
     ctl.set_active_layer(bg)
-    ctl.set_tool("text", size=20)
+    ctl.set_tool("text", layer=True, size=20)
     ctl.begin_stroke(10, 90)
     ctl.motion_stroke(60, 90)
     ctl.end_stroke(110, 90)
@@ -176,7 +176,7 @@ def main():
 
     # ---- vertical, and the painted mode ----------------------------------------------------------
     ctl = fresh()
-    ctl.set_tool("text_vertical", size=24)
+    ctl.set_tool("text_vertical", layer=True, size=24)
     click(ctl, 100, 10)
     type_text(ctl, "ABC")
     ctl.finish_tool()

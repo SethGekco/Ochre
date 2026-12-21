@@ -353,6 +353,18 @@ def main():
     check("...and a tool painting it writes that exact index",
           17 in set(np.unique(cell.plane("index")).tolist()))
 
+    # ---- text: antialiased glyphs, but only the chosen index ------------
+    # Text is the one painting tool whose coverage is ALWAYS antialiased.
+    # On a palette layer the edge is thresholded and the primary's index
+    # written as is, so no in-between colour can reach the file.
+    for name in ("text", "text_vertical"):
+        doc, layer, cell, ctx = setup()
+        ctx.primary_index = 200
+        tool = reg.create(name, text="Hi", size=14)
+        DRIVERS[name](tool, ctx)
+        check("%s writes exactly the chosen palette index" % name,
+              set(np.unique(cell.plane("index")).tolist()) == {5, 200})
+
     # ---- erasing means the transparent INDEX, not zero alpha -------------
     doc, layer, cell, ctx = setup()
     tool = reg.create("eraser", size=7)
