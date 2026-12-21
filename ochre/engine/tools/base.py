@@ -81,6 +81,9 @@ class ToolContext:
         # How close, in DOCUMENT pixels, counts as "on" a point -- a few
         # screen pixels, so the canvas updates it as the zoom changes.
         self.pick_radius = 4.0
+        # The view grid's (x, y) spacing, for a tool that snaps an object --
+        # not just the pointer -- to it. None when there is no view.
+        self.grid = None
 
     @property
     def cell(self):

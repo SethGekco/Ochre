@@ -168,6 +168,11 @@ class MainWindow(QMainWindow):
         # Size and other options change the footprint drawn under the cursor.
         bus.subscribe("tool.options", lambda **k: (self.options_bar.sync_values(**k),
                                                     self.canvas.apply_tool_cursor()))
+        # A live tool (Grid Draw) changed what it holds: the bar's read-outs
+        # and buttons follow, and the canvas shows the redrawn preview.
+        bus.subscribe("tool.state", lambda **k: (self.options_bar.sync_state(),
+                                                  self.canvas.refresh(),
+                                                  self.canvas.viewport().update()))
         bus.subscribe("frames.changed", lambda **k: (self.frames_dock.sync(),
                                                      self._update_frames_visible()))
         bus.subscribe("frame.changed", lambda **k: self._on_frame())

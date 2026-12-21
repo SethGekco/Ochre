@@ -168,6 +168,7 @@ DRIVERS = {
     "text_vertical": lambda t, c: (t.begin(c, ToolEvent(10, 2)), t.commit_text(c)),
     "curve":    lambda t, c: (_stroke(t, c, [(4, 4), (34, 28)]),
                               _stroke(t, c, [(14, 12), (30, 4)]), t.finish(c)),
+    "grid_draw": lambda t, c: (_stroke(t, c, [(4, 4), (34, 28)]), t.finish(c)),
     # ---- retouch family: each needs content it can actually change -------
     # An airbrush is used by HOLDING it: ticks while the pointer rests are
     # what build coverage past an index's 50% threshold. A quick swipe at

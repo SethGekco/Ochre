@@ -33,6 +33,7 @@ from ..engine.ini import IniDB
 from ..engine.selection import Selection
 from ..engine.settings import Settings
 from ..engine.tools import ToolContext, ToolEvent, ToolRegistry
+from ..engine.tools import options as tool_options
 
 
 class Controller:
@@ -1982,7 +1983,7 @@ class Controller:
                     data = json.load(fh)
             except (OSError, ValueError):
                 data = {}
-        spec = [o.name for o in self.tools.spec(tool)]
+        spec = [o.name for o in self.tools.spec(tool) if o.stores]
         opts = {k: v for k, v in self.tool_option_values(tool).items() if k in spec}
         data.setdefault(tool, {})[str(name)] = _plain(opts)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -2794,8 +2795,12 @@ class Controller:
         """Change one option of the active (or a named) tool. Remembered."""
         name = name or self.tool_name
         spec = {o.name: o for o in self.tools.spec(name)}
+        if key in spec and not spec[key].stores:
+            return None                 # a read-out or a button, not a value
+        old = None
         if key in spec:
             value = spec[key].coerce(value)
+            old = self._option_now(name, key)
         self._tool_overrides.setdefault(name, {})[key] = value
         if self.session is not None:
             self.session.remember_tool_option(name, key, value)
@@ -2808,7 +2813,69 @@ class Controller:
                 if rect is not None:
                     self.invalidate(rect)
         self.emit("tool.options", name=name, key=key, value=value)
+        # A chained pair (a cell's width and height): the partner scales by
+        # the same ratio while the chain is on. Its own call remembers it
+        # and updates the bar like any other change.
+        linked = spec[key].linked if key in spec else None
+        if linked and old and value != old and not getattr(self, "_linking", False):
+            partner, toggle = linked
+            theirs = self._option_now(name, partner)
+            if self._option_now(name, toggle) and partner in spec \
+                    and isinstance(theirs, (int, float)) and not isinstance(theirs, bool):
+                scaled = spec[partner].coerce(theirs * float(value) / float(old))
+                if scaled != theirs:
+                    # Once: the partner's own change must not scale this back.
+                    self._linking = True
+                    try:
+                        self.set_tool_option(partner, scaled, name)
+                    finally:
+                        self._linking = False
+        if name == self.tool_name:
+            self._tool_state()
         return value
+
+    def _option_now(self, name, key):
+        """An option's value as the tool in hand has it -- set_tool's keyword
+        options included -- else as remembered."""
+        if name == self.tool_name and self.tool is not None and key in self.tool.options:
+            return self.tool.option(key)
+        return self.tool_option_values(name).get(key)
+
+    def _tool_state(self):
+        """Tell the options bar a live tool changed: its read-outs and its
+        buttons follow. Only for tools that declare either, so a brush
+        stroke does not pay for an event per mouse move."""
+        if getattr(self, "_tool_live", False):
+            self.emit("tool.state")
+
+    def tool_action(self, name):
+        """An options-bar button: Apply finishes the tool's pending work,
+        Cancel abandons it -- the same as Enter and Escape on the canvas."""
+        if self.tool is None or not self.tool.active:
+            return None
+        if name == "apply":
+            result = self.finish_tool()
+        elif name == "cancel":
+            result = self.cancel_stroke()
+        else:
+            return None
+        self._tool_state()
+        return result
+
+    def nudge_tool(self, dx, dy):
+        """Arrow keys while a tool holds something live (Grid Draw's grid):
+        move it by whole pixels. False when the tool has nothing to nudge."""
+        tool = self.tool
+        if tool is None or not tool.active or not hasattr(tool, "nudge") \
+                or getattr(self, "_ctx", None) is None:
+            return False
+        rect = tool.nudge(self._ctx, dx, dy)
+        if rect is None:
+            return False
+        self.invalidate(rect)
+        self.dirty_since_save = True
+        self._tool_state()
+        return True
 
     def set_tool(self, name, **options):
         values = self.tool_option_values(name) if name in self.tools else {}
@@ -2826,6 +2893,8 @@ class Controller:
                 self.tool.cancel(self._context())
         self.tool = tool
         self.tool_name = name
+        self._tool_live = any(o.kind in (tool_options.INFO, tool_options.ACTION)
+                              for o in self.tools.spec(name))
         self.emit("tool.changed", name=name, tool=tool)
         return tool
 
@@ -2847,6 +2916,7 @@ class Controller:
         ctx.history_source = self.history_source
         ctx.pick_radius = self.pick_radius
         ctx.composite = self.merged
+        ctx.grid = tuple(self.grid[:2])
         return ctx
 
     def merged(self):
@@ -2992,6 +3062,8 @@ class Controller:
         if continuing and getattr(self, "_ctx", None) is not None:
             self._ctx.pick_radius = self.pick_radius
             rect = self.tool.begin(self._ctx, ToolEvent(x, y, pressure, modifiers, button))
+            self._take_request()
+            self._tool_state()
             return rect
         text_new = False
         if (getattr(self.tool, "name", "") == "text" and self.tool.option("layer", True)
@@ -3004,6 +3076,7 @@ class Controller:
         rect = self.tool.begin(self._ctx, ToolEvent(x, y, pressure, modifiers, button))
         self._sync_from_context()
         self.dirty_since_save = True
+        self._tool_state()
         return rect
 
     def motion_stroke(self, x, y, pressure=1.0, modifiers=0, button=1):
@@ -3012,6 +3085,7 @@ class Controller:
         x, y = self._snapped(x, y)
         rect = self.tool.motion(self._ctx, ToolEvent(x, y, pressure, modifiers, button))
         self._sync_from_context()
+        self._tool_state()
         return rect
 
     def end_stroke(self, x, y, pressure=1.0, modifiers=0, button=1):
@@ -3042,16 +3116,21 @@ class Controller:
             self.emit("paths.changed")
         if getattr(self.tool, "measurement", None) is not None:
             self.last_measure = self.tool.line
-        # A tool that needs the window (the Note tool wants a text box) says
-        # so through `request`; it is handed on once and cleared.
+        self._take_request()
+        self.emit("marks.changed")
+        self.emit("history.changed")
+        self._tool_state()
+        return result
+
+    def _take_request(self):
+        """A tool that needs the window (the Note tool wants a text box) or
+        the controller (Grid Draw made a layer to select) says so through
+        `request`; it is handed on once and cleared."""
         req = getattr(self.tool, "request", None)
         if req is not None:
             self.tool.request = None
             if not self._handle_tool_request(req):
                 self.emit("tool.request", request=req)
-        self.emit("marks.changed")
-        self.emit("history.changed")
-        return result
 
     def _handle_tool_request(self, req):
         """Requests the controller can carry out itself (no dialog needed),
@@ -3156,7 +3235,9 @@ class Controller:
                                lambda: transform.perspective_crop(self.doc, quad))
         else:
             self.invalidate()
+        self._take_request()
         self.emit("history.changed")
+        self._tool_state()
         return result
 
     def cancel_stroke(self):
@@ -3168,6 +3249,7 @@ class Controller:
             del self._sel_before
         if rect is not None:
             self.invalidate(rect if isinstance(rect, Rect) else self.doc.bounds)
+        self._tool_state()
         return rect
 
     def _sync_from_context(self):

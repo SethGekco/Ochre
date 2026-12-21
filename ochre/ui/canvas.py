@@ -1373,10 +1373,20 @@ class CanvasView(QAbstractScrollArea):
         # inside each shortcut's handler would be too late, the key would be
         # consumed already.
         if event.type() == QEvent.ShortcutOverride:
-            if self._text_tool() is not None or self._drawing:
+            if self._text_tool() is not None or self._drawing or self._nudges(event):
                 event.accept()
                 return True
         return super().event(event)
+
+    _NUDGE = {Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0), Qt.Key_Up: (0, -1), Qt.Key_Down: (0, 1)}
+
+    def _nudges(self, event):
+        """An arrow key the active tool will take: it holds something live
+        it can move (Grid Draw's grid). Otherwise arrows scroll as usual."""
+        tool = self.ctl.tool
+        return (event.key() in self._NUDGE and tool is not None and tool.active
+                and hasattr(tool, "nudge")
+                and not event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
 
     def keyPressEvent(self, event):
         # Text editing owns the keyboard while a text tool is mid-edit.
@@ -1401,6 +1411,14 @@ class CanvasView(QAbstractScrollArea):
             self.ctl.finish_tool()
             self.refresh()
             self.viewport().update()
+            return
+        # Arrows nudge by a pixel, Shift+arrows by ten, as in Photoshop.
+        if self._nudges(event) and not self._drawing:
+            dx, dy = self._NUDGE[event.key()]
+            step = 10 if event.modifiers() & Qt.ShiftModifier else 1
+            if self.ctl.nudge_tool(dx * step, dy * step):
+                self.refresh()
+                self.viewport().update()
             return
         # Paint.NET's two selection keys: Delete clears, Backspace fills
         # with the primary colour. Both are undoable edits on the controller.

@@ -714,6 +714,27 @@ def i_shape(g):
     g.ellipse(15, 15, 6, 6, fill=ACCENT, w=1.4)
 
 
+def i_grid_draw(g):
+    # A grid being dragged out, three cells by three, its far corner held by
+    # a handle. On whole pixels at 24 px, so the icon is as crisp as the
+    # pixel-aligned grids the tool draws.
+    for t in (8.5, 13.5):
+        g.line((t, 3), (t, 19), w=1.0)
+        g.line((3, t), (19, t), w=1.0)
+    g.rect(3, 3, 16, 16, w=2.0)
+    g.rect(16.5, 16.5, 5, 5, fill=ACCENT, w=1.0)
+
+
+def i_link(g):
+    # A chain: two links, the options bar's "these two move together".
+    g.p.save()
+    g.p.translate(12, 12)
+    g.p.rotate(-45)
+    g.rect(-9.5, -3.2, 11, 6.4, w=1.7, r=3.2)
+    g.rect(-1.5, -3.2, 11, 6.4, w=1.7, color=ACCENT, r=3.2)
+    g.p.restore()
+
+
 def i_freeform(g):
     p = QPainterPath(QPointF(4, 12))
     p.cubicTo(QPointF(3, 3), QPointF(13, 1), QPointF(16, 6))

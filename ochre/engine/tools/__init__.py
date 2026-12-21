@@ -33,6 +33,7 @@ from .pathtools import (AddAnchorTool, ConvertPointTool, CurvaturePenTool,
                         DeleteAnchorTool, DirectSelectTool, FreeformPenTool,
                         PathSelectTool, PenTool)
 from .boards import ArtboardTool, FrameTool
+from .griddraw import GridDrawTool
 from .vanishing import VanishingPointTool
 from .perspwarp import PerspectiveWarpTool
 from .blurgallery import BlurGalleryTool
@@ -62,7 +63,7 @@ BUILTIN = {
         PerspectiveCropTool, MoveLayerTool,
         SpotHealTool, RemoveTool, PatchTool, ContentAwareMoveTool,
         PenTool, CurvaturePenTool, FreeformPenTool, PathSelectTool, DirectSelectTool,
-        CurveTool, MeasureTool, ColorSamplerTool, CountTool, NoteTool, SliceTool,
+        CurveTool, GridDrawTool, MeasureTool, ColorSamplerTool, CountTool, NoteTool, SliceTool,
         SliceSelectTool, AddAnchorTool, DeleteAnchorTool, ConvertPointTool, PuppetWarpTool,
         ArtHistoryBrushTool, ArtboardTool, FrameTool,
         VanishingPointTool, PerspectiveWarpTool, BlurGalleryTool,
@@ -155,7 +156,7 @@ class ToolRegistry:
 
     def defaults(self, name):
         """A tool's default option values: its spec, then the INI, coerced."""
-        raw = {o.name: o.default for o in self.spec(name)}
+        raw = {o.name: o.default for o in self.spec(name) if o.stores}
         ini = dict(self._defaults.get(name, {}))
         for opt in self.spec(name):
             if opt.name in ini:
@@ -190,7 +191,8 @@ class ToolRegistry:
         # was only what the options bar displayed, while the tool fell back to
         # whatever literal its code passed to option() -- the airbrush drew at
         # full flow while the bar said 12%.
-        options = {o.name: o.default for o in getattr(cls, "options_spec", ()) or ()}
+        options = {o.name: o.default for o in getattr(cls, "options_spec", ()) or ()
+                   if o.stores}
         options.update(self._defaults.get(name, {}))
         options.update(overrides)
         tool = cls(**options)

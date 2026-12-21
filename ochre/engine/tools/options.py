@@ -19,16 +19,22 @@ or a remembered session -- is turned into something the tool can trust.
 """
 
 INT, FLOAT, BOOL, CHOICE, TEXT, FONT = "int", "float", "bool", "choice", "text", "font"
+# Not values. INFO is a read-out the tool fills in (the Grid Draw tool's
+# "12 x 8 cells"), ACTION a button ("Apply"). Both sit in the options bar
+# because that is where the user is looking, but neither is stored,
+# remembered or passed to a tool's constructor.
+INFO, ACTION = "info", "action"
 
 
 class Opt:
     __slots__ = ("name", "kind", "default", "label", "minimum", "maximum",
                  "step", "choices", "labels", "groups", "tip", "suffix",
-                 "decimals", "percent")
+                 "decimals", "percent", "icon", "when", "linked")
 
     def __init__(self, name, kind, default, label=None, minimum=None, maximum=None,
                  step=None, choices=None, labels=None, groups=None, tip="",
-                 suffix="", decimals=2, percent=False):
+                 suffix="", decimals=2, percent=False, icon=None, when=None,
+                 linked=None):
         self.name = name
         self.kind = kind
         self.default = default
@@ -47,6 +53,20 @@ class Opt:
         self.decimals = decimals
         # Show a 0..1 float as 0..100 %. Purely presentational.
         self.percent = percent
+        # A BOOL drawn as a toggle button with this icon (the chain between
+        # a width and a height) instead of a checkbox.
+        self.icon = icon
+        # (option, value): only shown while that option has that value, so
+        # a mode's own settings appear with it and not otherwise.
+        self.when = tuple(when) if when else None
+        # (partner, toggle): while the BOOL option `toggle` is on, changing
+        # this option scales `partner` by the same ratio -- a chained W/H.
+        self.linked = tuple(linked) if linked else None
+
+    @property
+    def stores(self):
+        """False for read-outs and buttons, which carry no value."""
+        return self.kind not in (INFO, ACTION)
 
     def label_for(self, choice):
         if choice in self.labels:
@@ -55,7 +75,7 @@ class Opt:
 
     def coerce(self, value):
         """A raw value made safe: typed, clamped, or the default."""
-        if value is None:
+        if value is None or not self.stores:
             return self.default
         try:
             if self.kind == BOOL:

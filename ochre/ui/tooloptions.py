@@ -14,6 +14,11 @@ Widgets update from the controller's "tool.options" event as well as feeding
 it, so a size changed with [ and ] shows up here immediately. Signals are
 blocked during those updates; otherwise every external change would echo
 back as a fresh user edit.
+
+Two kinds of entry carry no value. A read-out (INFO) shows what the tool
+says about its live state -- Grid Draw's "12 x 8 cells" -- and a button
+(ACTION) asks the controller to act, as Enter would. Both follow the
+controller's "tool.state" event, which only tools declaring them raise.
 """
 
 from PySide6.QtCore import QSize, Qt
@@ -93,6 +98,7 @@ class ToolOptionsBar(QToolBar):
         self.setIconSize(QSize(20, 20))
         self.ctl = controller
         self.widgets = {}            # option name -> (opt, widget)
+        self._actions = {}           # option name -> its toolbar actions, to show or hide
         self._syncing = False
         self.rebuild()
 
@@ -114,6 +120,7 @@ class ToolOptionsBar(QToolBar):
     def rebuild(self, **_):
         self.clear()
         self.widgets = {}
+        self._actions = {}
         name = self.ctl.tool_name
         if not name:
             return
@@ -136,19 +143,42 @@ class ToolOptionsBar(QToolBar):
             widget = self._make(opt, value)
             if widget is None:
                 continue
-            if opt.kind not in (O.BOOL,) and opt.groups is None:
+            actions = []
+            if opt.kind not in (O.BOOL, O.INFO, O.ACTION) and opt.groups is None:
                 label = QLabel(" %s " % opt.label)
                 label.setToolTip(opt.tip)
-                self.addWidget(label)
+                actions.append(self.addWidget(label))
             widget.setToolTip(opt.tip or opt.label)
-            self.addWidget(widget)
+            actions.append(self.addWidget(widget))
             self.widgets[opt.name] = (opt, widget)
+            self._actions[opt.name] = actions
+        self._sync_visibility(values)
+        self.sync_state()
         if not tools.spec(name):
             hint = QLabel("  No options for this tool.")
             hint.setEnabled(False)
             self.addWidget(hint)
 
     def _make(self, opt, value):
+        if opt.kind == O.INFO:
+            w = QLabel()
+            w.setEnabled(False)
+            return w
+        if opt.kind == O.ACTION:
+            w = QToolButton(self)
+            w.setText(opt.label)
+            w.setToolButtonStyle(Qt.ToolButtonTextOnly)
+            w.clicked.connect(lambda _c=False, n=opt.name: self.ctl.tool_action(n))
+            return w
+        if opt.kind == O.BOOL and opt.icon:
+            # A toggle drawn as its icon: the chain between a width and a height.
+            w = QToolButton(self)
+            w.setIcon(icons.tool_icon(opt.icon))
+            w.setCheckable(True)
+            w.setAutoRaise(True)
+            w.setChecked(bool(value))
+            w.toggled.connect(lambda v, n=opt.name: self._set(n, bool(v)))
+            return w
         if opt.kind == O.BOOL:
             w = QCheckBox(opt.label)
             w.setChecked(bool(value))
@@ -228,6 +258,8 @@ class ToolOptionsBar(QToolBar):
                     w.setChecked(bool(v))
                 elif isinstance(w, ShapePalette):
                     w.set_value(v)
+                elif isinstance(w, QToolButton) and w.isCheckable():
+                    w.setChecked(bool(v))
                 elif isinstance(w, QComboBox) and not isinstance(w, QFontComboBox):
                     w.setCurrentIndex(max(0, w.findData(v)))
                 elif isinstance(w, QFontComboBox):
@@ -238,5 +270,28 @@ class ToolOptionsBar(QToolBar):
                     w.setValue(int(round(float(v) * 100)) if opt.percent else int(v))
                 elif isinstance(w, QLineEdit):
                     w.setText(str(v or ""))
+            self._sync_visibility(values)
         finally:
             self._syncing = False
+
+    def _sync_visibility(self, values):
+        """Show a mode's own settings only while that mode is chosen."""
+        for opt_name, (opt, _w) in self.widgets.items():
+            if opt.when is None:
+                continue
+            key, want = opt.when
+            shown = values.get(key) == want
+            for action in self._actions.get(opt_name, ()):
+                action.setVisible(shown)
+
+    def sync_state(self, **_):
+        """Read-outs say what the tool reports now; buttons work only while
+        the tool has something to act on."""
+        tool = self.ctl.tool
+        for opt_name, (opt, w) in self.widgets.items():
+            if opt.kind == O.INFO:
+                text = tool.readout(opt_name) if hasattr(tool, "readout") else ""
+                w.setText(" %s " % text if text else "")
+                w.setEnabled(bool(tool is not None and tool.active))
+            elif opt.kind == O.ACTION:
+                w.setEnabled(bool(tool is not None and tool.active))
