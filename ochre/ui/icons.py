@@ -629,9 +629,18 @@ def i_magic_eraser(g):
 
 
 def i_bucket(g):
-    g.poly([(4, 10), (12, 2), (20, 10), (12, 18)], fill=ACCENT_SOFT, w=1.5)
-    g.line((4, 10), (20, 10), w=1.2)
-    _drop(g, 20, 17, 0.55, fill=ACCENT)
+    # A pail tipped to the right, its handle up, pouring from the lip.
+    g.p.save()
+    g.p.translate(10, 12.5)
+    g.p.rotate(40)
+    g.curve((-6, -4), (-6, -12.5), (6, -12.5), (6, -4), w=1.3)
+    g.poly([(-6, -4), (6, -4), (4.5, 7), (-4.5, 7)], fill=ACCENT_SOFT, w=1.5)
+    g.ellipse(0, -4, 6, 1.9, fill=ACCENT, w=1.3)
+    g.p.restore()
+    pour = QPainterPath(QPointF(16.6, 12.2))
+    pour.cubicTo(QPointF(19.5, 12.6), QPointF(20.5, 14.5), QPointF(20.3, 16.5))
+    g.path(pour, w=1.6, color=ACCENT)
+    _drop(g, 20.2, 19.2, 0.42, fill=ACCENT)
 
 
 def i_gradient(g):
